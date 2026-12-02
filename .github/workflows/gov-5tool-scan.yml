@@ -80,6 +80,7 @@ jobs:
             --post-id "$POST_ID" \
             --callback-url "$CALLBACK_URL" \
             --run-url "$RUN_URL" \
+            --source-dir target_src \
             --gitleaks gitleaks.json \
             --semgrep semgrep.json \
             --osv osv.json \

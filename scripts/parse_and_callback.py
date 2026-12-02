@@ -48,14 +48,121 @@ def korean_fix_hint(tool: str, rule_id: str, message: str = '') -> str:
     return '보안 점검 항목을 확인해 안전 설정으로 보완하세요.'
 
 
-def _load_json(path: str | None, default):
-    if not path or not os.path.isfile(path):
-        return default
+def _load_json_checked(path: str | None, default):
+    if not path:
+        return default, False
+    if not os.path.isfile(path):
+        return default, True
     try:
         with open(path, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            return json.load(f), False
     except Exception:
-        return default
+        return default, True
+
+
+def _load_json(path: str | None, default):
+    data, _ = _load_json_checked(path, default)
+    return data
+
+
+def parse_source_manifests(source_dir: str) -> dict:
+    """소스 트리에서 검사 대상 파일 수와 매니페스트(requirements/package/pyproject) 의존성을 추출한다."""
+    info = {
+        'scanned_files': 0,
+        'total_candidate_files': 0,
+        'packages': [],
+        'unpinned_sources': [],
+    }
+    if not source_dir or not os.path.isdir(source_dir):
+        return info
+
+    skip_dirs = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build'}
+    seen = set()
+
+    def push_dep(ecosystem: str, name: str, version: str, pinned: bool, rel_path: str) -> None:
+        clean = name.strip()
+        if not clean:
+            return
+        k = (ecosystem.lower(), clean.lower())
+        if k in seen:
+            return
+        seen.add(k)
+        info['packages'].append({
+            'ecosystem': ecosystem,
+            'name': clean,
+            'version': version.strip() or 'unpinned',
+            'pinned': bool(pinned),
+        })
+        if not pinned and rel_path not in info['unpinned_sources']:
+            info['unpinned_sources'].append(rel_path)
+
+    for root, dirs, files in os.walk(source_dir):
+        dirs[:] = [d for d in sorted(dirs) if d not in skip_dirs]
+        for fname in sorted(files):
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, source_dir).replace(os.sep, '/')
+            lower = fname.lower()
+            is_manifest = bool(
+                re.match(r'^requirements.*\.txt$', lower)
+                or lower in ('package.json', 'pyproject.toml')
+            )
+            is_code = bool(
+                re.search(r'\.(py|js|mjs|ts|sh|ya?ml)$', lower)
+                or lower == 'dockerfile'
+                or re.match(r'^\.env(\..+)?$', lower)
+            )
+            if not (is_manifest or is_code):
+                continue
+            info['total_candidate_files'] += 1
+            info['scanned_files'] += 1
+            if not is_manifest:
+                continue
+            try:
+                content = open(full, 'r', encoding='utf-8', errors='replace').read()
+            except Exception:
+                continue
+
+            if re.match(r'^requirements.*\.txt$', lower):
+                for raw_line in content.splitlines():
+                    line = raw_line.split('#', 1)[0].strip()
+                    if not line or line.startswith('-'):
+                        continue
+                    m_pin = re.match(r'^([A-Za-z0-9_.-]+(?:\[[^\]]+\])?)\s*==\s*([A-Za-z0-9.*+_!-]+)', line)
+                    if m_pin:
+                        push_dep('PyPI', re.sub(r'\[.*\]', '', m_pin.group(1)), m_pin.group(2), True, rel)
+                        continue
+                    m_rng = re.match(r'^([A-Za-z0-9_.-]+(?:\[[^\]]+\])?)\s*(>=|<=|~=|!=|>|<)\s*([A-Za-z0-9.*+_!-]+)', line)
+                    if m_rng:
+                        push_dep('PyPI', re.sub(r'\[.*\]', '', m_rng.group(1)), m_rng.group(3), False, rel)
+                        continue
+                    m_bare = re.match(r'^([A-Za-z0-9_.-]+)', line)
+                    if m_bare:
+                        push_dep('PyPI', m_bare.group(1), '', False, rel)
+            elif lower == 'package.json':
+                try:
+                    pkg = json.loads(content)
+                except Exception:
+                    pkg = {}
+                for sec in ('dependencies', 'devDependencies'):
+                    block = pkg.get(sec)
+                    if not isinstance(block, dict):
+                        continue
+                    for pname, spec in block.items():
+                        s = str(spec or '').strip()
+                        exact = bool(re.match(r'^\d+\.\d+\.\d+$', s))
+                        push_dep('npm', str(pname), s, exact, rel)
+            elif lower == 'pyproject.toml':
+                m_deps = re.search(r'dependencies\s*=\s*\[([\s\S]*?)\]', content)
+                if m_deps:
+                    for item in re.findall(r'["\']([^"\']+)["\']', m_deps.group(1)):
+                        m_pin = re.match(r'^([A-Za-z0-9_.-]+)\s*==\s*([A-Za-z0-9.*+_!-]+)', item.strip())
+                        if m_pin:
+                            push_dep('PyPI', m_pin.group(1), m_pin.group(2), True, rel)
+                        else:
+                            m_name = re.match(r'^([A-Za-z0-9_.-]+)', item.strip())
+                            if m_name:
+                                push_dep('PyPI', m_name.group(1), '', False, rel)
+    return info
 
 
 def build_report(
@@ -66,6 +173,8 @@ def build_report(
     osv_data=None,
     trivy_data=None,
     syft_data=None,
+    source_dir: str = '',
+    missing_tools=None,
 ) -> dict:
     findings = []
     auto_quarantine = False
@@ -171,25 +280,121 @@ def build_report(
                 'fix_hint': korean_fix_hint('osv-scanner', vid),
             })
 
-    # 5. Syft SBOM
+    # 5. Syft SBOM + 소스 매니페스트 보완
     artifacts = syft_data.get('artifacts', []) if isinstance(syft_data, dict) else []
     sbom_pkgs = []
     ecosystems = set()
+    seen_pkgs = set()
     for art in artifacts[:40]:
         eco = str(art.get('type') or 'unknown')
+        name = str(art.get('name') or '')
         ecosystems.add(eco)
         ver = str(art.get('version') or '')
+        seen_pkgs.add((eco.lower(), name.lower()))
         sbom_pkgs.append({
             'ecosystem': eco,
-            'name': str(art.get('name') or ''),
+            'name': name,
             'version': ver or 'unknown',
             'pinned': bool(ver),
         })
-    sbom_status = 'pass' if sbom_pkgs or isinstance(syft_data, dict) else 'na'
+
+    manifest_info = parse_source_manifests(source_dir)
+    manifest_unpinned = 0
+    for mp in manifest_info['packages']:
+        if not mp['pinned']:
+            manifest_unpinned += 1
+        key = (mp['ecosystem'].lower(), mp['name'].lower())
+        if key not in seen_pkgs and len(sbom_pkgs) < 40:
+            seen_pkgs.add(key)
+            ecosystems.add(mp['ecosystem'])
+            sbom_pkgs.append(mp)
+
+    if manifest_unpinned > 0:
+        if osv_status in ('pass', 'na'):
+            osv_status = 'warn'
+        findings.append({
+            'tool': 'osv-scanner',
+            'severity': 'LOW',
+            'rule': 'unpinned-dependency-versions',
+            'file': manifest_info['unpinned_sources'][0] if manifest_info['unpinned_sources'] else 'requirements.txt',
+            'line': 1,
+            'message': f'버전이 == 로 고정되지 않은 의존성 {manifest_unpinned}건이 있습니다.',
+            'fix_hint': '정부 GitLab OSV·SBOM 재현성 확보를 위해 requirements.txt 버전을 == 로 고정하는 것을 권장합니다.',
+        })
+
+    # Fail-closed: 리포트 누락/파싱 실패 도구는 pass 로 숨기지 않고 warn 처리
+    missing_norm = {str(t).strip().lower() for t in (missing_tools or []) if str(t).strip()}
+    sbom_status = 'pass' if (sbom_pkgs or isinstance(syft_data, dict)) else 'na'
+
+    if 'gitleaks' in missing_norm:
+        if gitleaks_status in ('pass', 'na'):
+            gitleaks_status = 'warn'
+        findings.append({
+            'tool': 'gitleaks',
+            'severity': 'WARNING',
+            'rule': 'scanner-output-missing',
+            'file': '',
+            'line': 1,
+            'message': 'Gitleaks 결과 리포트가 생성되지 않았거나 파싱에 실패했습니다.',
+            'fix_hint': 'Actions 실행 로그에서 Gitleaks 단계 오류 여부를 확인하세요.',
+        })
+    if 'semgrep' in missing_norm:
+        if semgrep_status in ('pass', 'na'):
+            semgrep_status = 'warn'
+        findings.append({
+            'tool': 'semgrep',
+            'severity': 'WARNING',
+            'rule': 'scanner-output-missing',
+            'file': '',
+            'line': 1,
+            'message': 'Semgrep 결과 리포트가 생성되지 않았거나 파싱에 실패했습니다.',
+            'fix_hint': 'Actions 실행 로그에서 Semgrep 단계 오류 여부를 확인하세요.',
+        })
+    if 'osv-scanner' in missing_norm or 'osv' in missing_norm:
+        if osv_status in ('pass', 'na'):
+            osv_status = 'warn'
+        findings.append({
+            'tool': 'osv-scanner',
+            'severity': 'WARNING',
+            'rule': 'scanner-output-missing',
+            'file': '',
+            'line': 1,
+            'message': 'OSV-Scanner 결과 리포트가 생성되지 않았거나 파싱에 실패했습니다.',
+            'fix_hint': 'Actions 실행 로그에서 OSV-Scanner 단계 오류 여부를 확인하세요.',
+        })
+    if 'trivy' in missing_norm:
+        if trivy_status in ('pass', 'na'):
+            trivy_status = 'warn'
+        findings.append({
+            'tool': 'trivy',
+            'severity': 'WARNING',
+            'rule': 'scanner-output-missing',
+            'file': '',
+            'line': 1,
+            'message': 'Trivy 결과 리포트가 생성되지 않았거나 파싱에 실패했습니다.',
+            'fix_hint': 'Actions 실행 로그에서 Trivy 단계 오류 여부를 확인하세요.',
+        })
+    if 'syft' in missing_norm or 'sbom' in missing_norm:
+        if sbom_status in ('pass', 'na'):
+            sbom_status = 'warn'
+        findings.append({
+            'tool': 'sbom',
+            'severity': 'WARNING',
+            'rule': 'scanner-output-missing',
+            'file': '',
+            'line': 1,
+            'message': 'Syft SBOM 결과 리포트가 생성되지 않았거나 파싱에 실패했습니다.',
+            'fix_hint': 'Actions 실행 로그에서 Syft 단계 오류 여부를 확인하세요.',
+        })
+
     sbom_summary = {
-        'total_packages': len(artifacts),
+        'total_packages': max(len(artifacts), len(sbom_pkgs)),
         'pinned_count': sum(1 for p in sbom_pkgs if p['pinned']),
         'unpinned_count': sum(1 for p in sbom_pkgs if not p['pinned']),
+        'scanned_files': manifest_info['scanned_files'],
+        'total_candidate_files': manifest_info['total_candidate_files'],
+        'truncated_files': 0,
+        'skipped_files': 0,
         'ecosystems': sorted(ecosystems),
         'packages': sbom_pkgs,
     }
@@ -229,6 +434,7 @@ def main() -> int:
     ap.add_argument('--post-id', type=int, required=True)
     ap.add_argument('--callback-url', required=True)
     ap.add_argument('--run-url', default='')
+    ap.add_argument('--source-dir', default='')
     ap.add_argument('--gitleaks', default='')
     ap.add_argument('--semgrep', default='')
     ap.add_argument('--osv', default='')
@@ -240,14 +446,33 @@ def main() -> int:
     if not secret:
         raise SystemExit('SCANNER_CALLBACK_SECRET is required')
 
+    missing_tools = []
+    gl_data, gl_miss = _load_json_checked(args.gitleaks, [])
+    if gl_miss:
+        missing_tools.append('gitleaks')
+    sg_data, sg_miss = _load_json_checked(args.semgrep, {})
+    if sg_miss:
+        missing_tools.append('semgrep')
+    osv_data, osv_miss = _load_json_checked(args.osv, {})
+    if osv_miss:
+        missing_tools.append('osv-scanner')
+    tr_data, tr_miss = _load_json_checked(args.trivy, {})
+    if tr_miss:
+        missing_tools.append('trivy')
+    sy_data, sy_miss = _load_json_checked(args.syft, {})
+    if sy_miss:
+        missing_tools.append('syft')
+
     report = build_report(
         post_id=args.post_id,
         run_url=args.run_url,
-        gitleaks_data=_load_json(args.gitleaks, []),
-        semgrep_data=_load_json(args.semgrep, {}),
-        osv_data=_load_json(args.osv, {}),
-        trivy_data=_load_json(args.trivy, {}),
-        syft_data=_load_json(args.syft, {}),
+        gitleaks_data=gl_data,
+        semgrep_data=sg_data,
+        osv_data=osv_data,
+        trivy_data=tr_data,
+        syft_data=sy_data,
+        source_dir=args.source_dir,
+        missing_tools=missing_tools,
     )
     raw_body = json.dumps(report, separators=(',', ':'), ensure_ascii=False)
     ts = str(int(time.time()))
