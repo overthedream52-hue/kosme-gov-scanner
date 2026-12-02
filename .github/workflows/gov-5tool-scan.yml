@@ -1,0 +1,87 @@
+name: KOSME Gov 5-Tool Deep Security Scan
+
+on:
+  repository_dispatch:
+    types: [kosme-gov-scan]
+
+permissions:
+  contents: read
+
+jobs:
+  scan-5tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout scanner scripts
+        uses: actions/checkout@v4
+
+      - name: Validate payload & shallow clone target repo (read-only)
+        env:
+          TARGET_REPO: ${{ github.event.client_payload.target_repo }}
+          TARGET_BRANCH: ${{ github.event.client_payload.target_branch }}
+        run: |
+          if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid target_repo" >&2
+            exit 1
+          fi
+          mkdir -p target_src
+          if [[ -n "$TARGET_BRANCH" ]]; then
+            if [[ ! "$TARGET_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$TARGET_BRANCH" == *".."* ]]; then
+              echo "Invalid target_branch" >&2
+              exit 1
+            fi
+            git clone --depth 1 --branch "$TARGET_BRANCH" "https://github.com/${TARGET_REPO}.git" target_src
+          else
+            git clone --depth 1 "https://github.com/${TARGET_REPO}.git" target_src
+          fi
+          rm -rf target_src/.git
+
+      - name: 1. Gitleaks (Secret Detection)
+        run: |
+          curl -fsSL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          chmod +x gitleaks
+          ./gitleaks detect --source target_src --no-git --report-format json --report-path gitleaks.json --exit-code 0 || true
+
+      - name: 2. Semgrep (SAST)
+        run: |
+          python3 -m pip install --quiet semgrep
+          semgrep scan --config p/python --config p/javascript --config p/secrets --json --output semgrep.json target_src || true
+
+      - name: 3. OSV-Scanner (Dependency CVE)
+        run: |
+          curl -fsSL -o osv-scanner https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_linux_amd64
+          chmod +x osv-scanner
+          ./osv-scanner scan source -r --format json --output osv.json target_src || ./osv-scanner scan -r --format json --output osv.json target_src || true
+
+      - name: 4a. Setup Trivy (No pipe-to-shell)
+        uses: aquasecurity/setup-trivy@v0.3.1
+        continue-on-error: true
+
+      - name: 4b. Trivy Scan (Misconfig & Vuln)
+        run: trivy fs --format json --output trivy.json target_src || true
+
+      - name: 5. Syft (SBOM)
+        uses: anchore/sbom-action@v0.24.4
+        continue-on-error: true
+        with:
+          path: target_src
+          format: syft-json
+          output-file: syft.json
+
+      - name: Scrub & Send HMAC-SHA256 Callback
+        env:
+          SCANNER_CALLBACK_SECRET: ${{ secrets.SCANNER_CALLBACK_SECRET }}
+          POST_ID: ${{ github.event.client_payload.post_id }}
+          CALLBACK_URL: ${{ github.event.client_payload.callback_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 scripts/parse_and_callback.py \
+            --post-id "$POST_ID" \
+            --callback-url "$CALLBACK_URL" \
+            --run-url "$RUN_URL" \
+            --gitleaks gitleaks.json \
+            --semgrep semgrep.json \
+            --osv osv.json \
+            --trivy trivy.json \
+            --syft syft.json
